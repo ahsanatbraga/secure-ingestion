@@ -1,0 +1,12 @@
+{
+  "name": "secure-ingest-node",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Node.js AWS SAM implementation of the secure serverless ingestion API.",
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.744.0",
+    "@aws-sdk/client-s3": "^3.744.0",
+    "@aws-sdk/client-secrets-manager": "^3.744.0"
+  }
+}

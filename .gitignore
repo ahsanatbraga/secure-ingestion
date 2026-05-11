@@ -1,0 +1,13 @@
+node_modules/
+.aws-sam/
+samconfig.toml
+response.json
+.env
+.DS_Store
+
+# Python build/test artefacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/

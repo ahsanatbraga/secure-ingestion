@@ -1,0 +1,612 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Secure Node.js SAM solution for the serverless ingestion API.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: secure-ingest
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Short project prefix used in resource names and tags.
+  Environment:
+    Type: String
+    Default: dev
+    AllowedPattern: "^[a-z][a-z0-9-]{1,12}$"
+    Description: Deployment environment and HTTP API stage name.
+  BucketNameSalt:
+    Type: String
+    AllowedPattern: "^[a-z0-9][a-z0-9-]{3,11}$"
+    Description: Short lowercase suffix used only for globally unique S3 bucket names.
+  ApiBearerToken:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    MaxLength: 256
+    # JSON-safe charset so the value embeds in the secret SecretString without escaping.
+    # `openssl rand -hex 32` satisfies this trivially.
+    AllowedPattern: "^[A-Za-z0-9._~-]+$"
+    Description: Bearer token stored in Secrets Manager and required by the HTTP API authorizer.
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+    Description: Retention period for Lambda and API Gateway CloudWatch log groups.
+  SummaryRetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 1
+    MaxValue: 3650
+    Description: Lifecycle retention period for summary files in S3.
+  SummaryScheduleEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Enables or disables the weekly EventBridge summary schedule.
+  SummaryScheduleExpression:
+    Type: String
+    Default: cron(0 0 ? * MON *)
+    Description: EventBridge schedule expression. Default is every Monday at 00:00 UTC.
+  ReservedConcurrencyEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    # Set to "false" on accounts whose Lambda concurrency ceiling is too low to allow
+    # reservations. New / sandbox accounts cap at ConcurrentExecutions=10 with
+    # UnreservedConcurrentExecutions required to stay >= 10 — meaning no reservations
+    # are possible. Production accounts should keep this true.
+    Description: Enables Lambda reserved concurrency caps for cost and blast-radius control.
+  AuthorizerReservedConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: Reserved concurrency cap for the authorizer Lambda.
+  IngestReservedConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: Reserved concurrency cap for the ingest Lambda.
+  SummaryReservedConcurrency:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: Reserved concurrency cap for the summary Lambda.
+  EnablePointInTimeRecovery:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enables DynamoDB point-in-time recovery. Disabled by default to keep dev costs minimal.
+  RetainPersistentResources:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      When true, the KMS key, Secrets Manager secret, DynamoDB table, and S3 bucket use
+      DeletionPolicy/UpdateReplacePolicy=Retain so they survive stack deletion or replacement.
+      Default false makes dev/test cycles tear down cleanly. Set true for production.
+  KmsPendingWindowInDays:
+    Type: Number
+    Default: 7
+    MinValue: 7
+    MaxValue: 30
+    Description: >
+      Waiting period (days) before the CMK is permanently deleted after the stack is
+      deleted.
+  CostCenter:
+    Type: String
+    Default: Coimbra
+    Description: Cost-allocation tag value.
+  DataClassification:
+    Type: String
+    Default: Internal
+    AllowedValues: [Public, Internal, Confidential, Restricted]
+    Description: Data-classification tag value applied to every resource.
+  ManagedBy:
+    Type: String
+    Default: AWS SAM
+    Description: Provisioning-tool tag value applied to every resource.
+Conditions:
+  UseReservedConcurrency: !Equals [!Ref ReservedConcurrencyEnabled, "true"]
+  UsePointInTimeRecovery: !Equals [!Ref EnablePointInTimeRecovery, "true"]
+  RetainPersistent: !Equals [!Ref RetainPersistentResources, "true"]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures:
+      - arm64
+    MemorySize: 128
+    # CodeUri is set per-function so each Lambda zip ships only its own handler —
+    # no cross-function source visible in the console.
+    Tags:
+      Project: !Ref ProjectName
+      Environment: !Ref Environment
+      CostCenter: !Ref CostCenter
+      DataClassification: !Ref DataClassification
+      ManagedBy: !Ref ManagedBy
+
+Resources:
+  ProjectKmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: !If [RetainPersistent, Retain, Delete]
+    UpdateReplacePolicy: !If [RetainPersistent, Retain, Delete]
+    Properties:
+      Description: !Sub "CMK for ${ProjectName}-${Environment}-node records, summaries, and secrets."
+      EnableKeyRotation: true
+      PendingWindowInDays: !Ref KmsPendingWindowInDays
+      # Account-root delegation pattern: the key policy stays stable, and per-service
+      # access is gated through IAM role policies + kms:ViaService conditions below.
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableIamDelegationForThisAccount
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  ProjectKmsAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${ProjectName}-${Environment}-node-key"
+      TargetKeyId: !Ref ProjectKmsKey
+
+  ApiTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: !If [RetainPersistent, Retain, Delete]
+    UpdateReplacePolicy: !If [RetainPersistent, Retain, Delete]
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/node/api-token"
+      Description: Bearer token used by the HTTP API Lambda authorizer.
+      KmsKeyId: !GetAtt ProjectKmsKey.Arn
+      SecretString: !Sub '{"token":"${ApiBearerToken}"}'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  RecordsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [RetainPersistent, Retain, Delete]
+    UpdateReplacePolicy: !If [RetainPersistent, Retain, Delete]
+    Properties:
+      TableName: !Sub "${ProjectName}-${Environment}-node-records"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: recordId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: recordId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !GetAtt ProjectKmsKey.Arn
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePointInTimeRecovery, true, false]
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  SummaryBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [RetainPersistent, Retain, Delete]
+    UpdateReplacePolicy: !If [RetainPersistent, Retain, Delete]
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-node-${AWS::Region}-${BucketNameSalt}-summaries"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt ProjectKmsKey.Arn
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireSummaryObjects
+            Status: Enabled
+            Prefix: summaries/
+            ExpirationInDays: !Ref SummaryRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref SummaryRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  SummaryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SummaryBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # denies any S3 access over plain HTTP
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt SummaryBucket.Arn
+              - !Sub "${SummaryBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${ProjectName}-${Environment}-node-api"
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-node-api"
+      StageName: !Ref Environment
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength","integrationErrorMessage":"$context.integrationErrorMessage","authorizerError":"$context.authorizer.error"}'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      Auth:
+        DefaultAuthorizer: ApiTokenAuthorizer
+        Authorizers:
+          ApiTokenAuthorizer:
+            AuthorizerPayloadFormatVersion: 2.0
+            EnableFunctionDefaultPermissions: true
+            EnableSimpleResponses: true
+            FunctionArn: !GetAtt AuthorizerFunction.Arn
+            Identity:
+              Headers:
+                - Authorization
+              ReauthorizeEvery: 300
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        CostCenter: !Ref CostCenter
+        DataClassification: !Ref DataClassification
+        ManagedBy: !Ref ManagedBy
+
+  AuthorizerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-${Environment}-node-auth-fn"
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  IngestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-${Environment}-node-ingest-fn"
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  SummaryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-${Environment}-node-summary-fn"
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  AuthorizerFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-node-auth-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AuthorizerLeastPrivilegePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${AuthorizerLogGroup.Arn}:*"
+              - Sid: ReadOnlyApiTokenSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref ApiTokenSecret
+              - Sid: DecryptApiTokenViaSecretsManager
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt ProjectKmsKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  IngestFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-node-ingest-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: IngestLeastPrivilegePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${IngestLogGroup.Arn}:*"
+              - Sid: InsertRecordsOnly
+                Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt RecordsTable.Arn
+              - Sid: KmsForDynamoDbOnly
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt ProjectKmsKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  SummaryFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-node-summary-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SummaryLeastPrivilegePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${SummaryLogGroup.Arn}:*"
+              - Sid: ScanRecordsForCount
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !GetAtt RecordsTable.Arn
+              - Sid: WriteSummaryObjectsOnly
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${SummaryBucket.Arn}/summaries/*"
+              - Sid: KmsForDynamoDbReadAndS3Write
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt ProjectKmsKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:ViaService:
+                      - !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+                      - !Sub "s3.${AWS::Region}.amazonaws.com"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: DataClassification
+          Value: !Ref DataClassification
+        - Key: ManagedBy
+          Value: !Ref ManagedBy
+
+  AuthorizerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-node-auth-fn"
+      CodeUri: src/authorizer/
+      Handler: app.handler
+      Description: Validates API bearer tokens against Secrets Manager.
+      Timeout: 10
+      ReservedConcurrentExecutions: !If [UseReservedConcurrency, !Ref AuthorizerReservedConcurrency, !Ref AWS::NoValue]
+      Role: !GetAtt AuthorizerFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref AuthorizerLogGroup
+      Environment:
+        Variables:
+          TOKEN_SECRET_ARN: !Ref ApiTokenSecret
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-node-ingest-fn"
+      CodeUri: src/ingest/
+      Handler: app.handler
+      Description: Validates incoming requests and stores records in DynamoDB.
+      Timeout: 10
+      ReservedConcurrentExecutions: !If [UseReservedConcurrency, !Ref IngestReservedConcurrency, !Ref AWS::NoValue]
+      Role: !GetAtt IngestFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref IngestLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref RecordsTable
+      Events:
+        CreateRecord:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /records
+            Method: POST
+            PayloadFormatVersion: "2.0"
+
+  SummaryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-node-summary-fn"
+      CodeUri: src/summary/
+      Handler: app.handler
+      Description: Writes weekly DynamoDB item-count summaries to S3.
+      Timeout: 15
+      ReservedConcurrentExecutions: !If [UseReservedConcurrency, !Ref SummaryReservedConcurrency, !Ref AWS::NoValue]
+      Role: !GetAtt SummaryFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref SummaryLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref RecordsTable
+          SUMMARY_BUCKET_NAME: !Ref SummaryBucket
+      Events:
+        WeeklySummary:
+          Type: Schedule
+          Properties:
+            Name: !Sub "${ProjectName}-${Environment}-node-weekly-summary"
+            Description: Writes a weekly operational summary file to S3.
+            Schedule: !Ref SummaryScheduleExpression
+            Enabled: !Equals [!Ref SummaryScheduleEnabled, "true"]
+
+Outputs:
+  ApiId:
+    Description: HTTP API identifier.
+    Value: !Ref HttpApi
+  ApiEndpoint:
+    Description: Authenticated HTTP API endpoint for record ingestion.
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Environment}/records"
+  RecordsTableName:
+    Description: DynamoDB table storing ingested records.
+    Value: !Ref RecordsTable
+  SummaryBucketName:
+    Description: S3 bucket storing weekly summary JSON files.
+    Value: !Ref SummaryBucket
+  ApiTokenSecretName:
+    Description: Secrets Manager secret name containing the API bearer token.
+    Value: !Sub "/${ProjectName}/${Environment}/node/api-token"
+  ApiTokenSecretArn:
+    Description: Secrets Manager secret ARN containing the API bearer token.
+    Value: !Ref ApiTokenSecret
+  SummaryFunctionName:
+    Description: Lambda function name for manual summary generation.
+    Value: !Ref SummaryFunction
+  KmsKeyArn:
+    Description: Customer-managed KMS key used for DynamoDB, S3, and Secrets Manager encryption.
+    Value: !GetAtt ProjectKmsKey.Arn
